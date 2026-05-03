@@ -1,0 +1,37 @@
+**/__pycache__/
+
+# Data / outputs
+outputs/
+outputs_*/
+colmap_luffy/
+colmap_luffy_*/
+dec_7_*/
+data_*/
+nov_18_*/
+nutella_*/
+cup_*/
+*_masked/
+*_masked_*/
+test_nav_*/
+
+# Generated job scripts
+P[0-9]*_[0-9]*_[0-9]*_*.sh
+
+# Archives & binaries
+*.tar
+*.zip
+*.ply
+
+# Misc generated
+*.jpg
+*.png
+*.mp4
+*.bin
+*.exr
+*.npy
+*.ini
+*.txt
+*.db
+*.log
+*.out
+merged*
