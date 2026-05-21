@@ -27,6 +27,26 @@ def parse_args():
                         help="Start and end frames")
     parser.add_argument("--nav_demo", type=str, nargs='+', required=False, default=None,
                         help="Navigation demo(s); one or more demo keys")
+    parser.add_argument("--skip_demos", type=str, nargs='+', required=False, default=None,
+                        help="Demo keys to fully exclude from COLMAP. Their entire span "
+                             "(per global_start_end_frames.json) is removed from homo90.txt "
+                             "and add_frames re-adds nothing for them.")
+    parser.add_argument("--pre_il_lo_offset", type=int, default=150,
+                        help="add_frames pre-IL window lower offset: keep_lo = il_start - this")
+    parser.add_argument("--pre_il_hi_offset", type=int, default=50,
+                        help="add_frames pre-IL window upper offset: keep_hi = il_start + this")
+    parser.add_argument("--frame_step", type=int, default=2,
+                        help="add_frames sampling step within the pre-IL keep window (nav demos)")
+    parser.add_argument("--man_frames_per_demo", type=int, default=4,
+                        help="add_frames picks this many evenly-spaced frames "
+                             "per man demo within [il_start - pre_il_lo_offset, il_start - 1] "
+                             "clamped to the demo's own span. Replaces stride sampling "
+                             "for man demos so each manipulation contributes a fixed "
+                             "small number of pre-IL context frames to COLMAP.")
+    parser.add_argument("--max_homo_frames", type=int, default=1200,
+                        help="If homo90.txt has more than this many lines after "
+                             "add_frames + remove_list, print a warning. Set to 0 "
+                             "to disable the check.")
     parser.add_argument("--opt_cam", action='store_true', help="Optimize camera intrinsics during sparse reconstruction")
     parser.add_argument("--homo_overlap", type=float, default=0.98, help="Overlap threshold for homography filtering")
     parser.add_argument("--longside", type=int, default=480, help="Long side resolution for extracted frames")
@@ -76,7 +96,10 @@ class PipelineExecutor:
                  make_log_and_dirs=True,
                  start_end_frames = None,
                  nav_demo=None, opt_cam=False, homo_overlap=0.98,
-                 shared_frames_dir=None, parallel=False, remove_list=None
+                 shared_frames_dir=None, parallel=False, remove_list=None,
+                 skip_demos=None,
+                 pre_il_lo_offset=150, pre_il_hi_offset=50, frame_step=2,
+                 man_frames_per_demo=4, max_homo_frames=1200,
                  ):
         """
         Args:
@@ -89,6 +112,12 @@ class PipelineExecutor:
         self.camera_model = camera_model
         self.longside = longside
         self.nav_demo = nav_demo
+        self.skip_demos = skip_demos
+        self.pre_il_lo_offset = pre_il_lo_offset
+        self.pre_il_hi_offset = pre_il_hi_offset
+        self.frame_step = frame_step
+        self.man_frames_per_demo = man_frames_per_demo
+        self.max_homo_frames = max_homo_frames
         self.opt_cam = opt_cam
         self.homo_overlap = homo_overlap
         self.parallel = parallel
@@ -203,46 +232,149 @@ class PipelineExecutor:
             sys.exit(1)
         self.logger.info(f'Done sparse')
     
-    def add_frames(self, nav_demos=None):
+    def add_frames(self, nav_demos=None, skip_demos=None,
+                   pre_il_lo_offset=150, pre_il_hi_offset=50, frame_step=2,
+                   man_frames_per_demo=4):
+        """Re-add per-demo pre-IL frames to homo90.txt after the homography filter.
+
+        Window logic (entry = global_start_end_frames.json[demo]):
+          - il_start    = entry[2]
+          - end_of_demo = entry[3]
+          - nav: keep stride-`frame_step` over [il_start - pre_il_lo_offset, il_start + pre_il_hi_offset]
+          - man: keep `man_frames_per_demo` evenly-spaced frames over
+                 [max(span_lo, il_start - pre_il_lo_offset), il_start - 1]
+                 — clamped to the demo's own span so neighboring demos don't bleed in,
+                 and capped at a fixed small count (default 4) since each
+                 manipulation only contributes pre-IL context, not parallax.
+          - skip_demos: drop the demo's full frame span from homo90.txt entirely.
+
+        Globally forbidden (re-added frames must not land here):
+          - every demo's [il_start, end_of_demo] (matches homography filter's
+            --drop_man_frames behavior; nav demos' forbidden range is tiny)
+          - every skip_demos demo's full span
+        """
+
+        def _evenly_spaced(lo, hi, n):
+            if lo > hi or n <= 0:
+                return []
+            if n == 1:
+                return [(lo + hi) // 2]
+            return sorted({int(round(lo + i * (hi - lo) / (n - 1))) for i in range(n)})
+
         if nav_demos is None:
             nav_demos = []
         if isinstance(nav_demos, str):
             nav_demos = [nav_demos]
+        if skip_demos is None:
+            skip_demos = []
+        if isinstance(skip_demos, str):
+            skip_demos = [skip_demos]
+        nav_set  = set(nav_demos)
+        skip_set = set(skip_demos)
 
         if self.start_end_frames is None:
             return
         with open(self.start_end_frames, "r") as f:
             start_end_frames = json.load(f)
 
-        frame_strs_to_keep = []
-        for key in start_end_frames.keys():
-            if key in nav_demos:
-                print(f"Using {key} as nav demo")
-                start_end_frames_curr = start_end_frames[key]
-                start_frame = max(0, start_end_frames_curr[2] - 100)
-                end_frame = start_end_frames_curr[0] + 2
-                frame_strs_to_keep += ['{:06d}.png'.format(i)
-                                        for i in range(start_frame, end_frame + 1, 2)]
-            else:
-                start_end_frames_curr = start_end_frames[key]
-                # Add pre-manipulation frames (same range as nav demos)
-                # start_frame = max(0, start_end_frames_curr[2] - 100)
-                # end_frame = start_end_frames_curr[0] + 2
-                # frame_strs_to_keep += ['{:06d}.png'.format(i)
-                #                         for i in range(start_frame, end_frame + 1, 2)]
-                # # Also keep a couple frames after il_start
-                il_start = start_end_frames_curr[2] - 10
-                frame_strs_to_keep += ['{:06d}.png'.format(i)
-                                        for i in range(il_start, il_start + 4, 1)]
+        # Per-demo span = (prev_demo_end + 1, this_demo_end_of_demo). Used to
+        # remove every frame of a skip_demo from homo90.txt.
+        sorted_keys = sorted(start_end_frames.keys(),
+                             key=lambda k: start_end_frames[k][3])
+        span_lo = {}
+        prev_end = -1
+        for k in sorted_keys:
+            span_lo[k] = prev_end + 1
+            prev_end  = start_end_frames[k][3]
 
-        frame_strs_to_keep = set(frame_strs_to_keep)
+        frames_to_keep = set()
+        frames_to_drop = set()
+        global_forbidden = set()
+
+        # Pass 1: build the global forbidden set (per-demo IL windows + skip_demo full spans).
+        for key, entry in start_end_frames.items():
+            il_start    = entry[2]
+            end_of_demo = entry[3]
+            for n in range(il_start, end_of_demo + 1):
+                global_forbidden.add(f'{n:06d}.png')
+            if key in skip_set:
+                lo, hi = span_lo[key], end_of_demo
+                for n in range(lo, hi + 1):
+                    fname = f'{n:06d}.png'
+                    global_forbidden.add(fname)
+                    frames_to_drop.add(fname)
+
+        # Pass 2: per-demo keep windows (filtered by global_forbidden so a nav
+        # demo's +50 buffer can't drag a neighboring demo's IL frames back in).
+        for key, entry in start_end_frames.items():
+            if key in skip_set:
+                print(f"[add_frames] skip_demos: dropping {key} entirely "
+                      f"({span_lo[key]}..{entry[3]})")
+                continue
+
+            il_start = entry[2]
+            if key in nav_set:
+                keep_lo = max(0, il_start - pre_il_lo_offset)
+                keep_hi = il_start + pre_il_hi_offset
+                rng = list(range(keep_lo, keep_hi + 1, frame_step))
+                tag = "nav"
+                window_str = f"[{keep_lo}, {keep_hi}] step={frame_step}"
+            else:
+                # man: pick man_frames_per_demo evenly-spaced frames within
+                # the demo's own pre-IL chunk. Clamping to span_lo prevents
+                # picks from leaking into the previous demo's manipulation
+                # window or its own pre-IL contribution.
+                keep_lo = max(span_lo[key], il_start - pre_il_lo_offset)
+                keep_hi = il_start - 1
+                rng = _evenly_spaced(keep_lo, keep_hi, man_frames_per_demo)
+                tag = "man"
+                window_str = (f"[{keep_lo}, {keep_hi}] "
+                              f"n={man_frames_per_demo}")
+            kept_for_demo = 0
+            for n in rng:
+                fname = f'{n:06d}.png'
+                if fname in global_forbidden:
+                    continue
+                frames_to_keep.add(fname)
+                kept_for_demo += 1
+            # man-only: also include the LAST manipulation frame (colmap_end =
+            # entry[1]) of each man demo, bypassing global_forbidden so it
+            # survives the il-window exclusion. Useful for downstream tools
+            # that need a pose at the end of each manipulation.
+            if key not in nav_set:
+                colmap_end = entry[1]
+                last_man = f'{colmap_end:06d}.png'
+                if last_man not in frames_to_keep:
+                    frames_to_keep.add(last_man)
+                    print(f"[add_frames] man-last: {key} added frame {last_man}")
+            print(f"[add_frames] {tag}: {key} window={window_str} kept={kept_for_demo}")
+
         with open(self.homo_path, 'r') as fp:
-            lines = fp.readlines()
-        lines_new = [line for line in list(frame_strs_to_keep) if line not in lines]
-        lines.extend(f"{frame}\n" for frame in lines_new)
+            lines = [l.strip() for l in fp.readlines() if l.strip()]
+
+        before = len(lines)
+        lines = [l for l in lines if l not in frames_to_drop]
+        dropped = before - len(lines)
+
+        existing = set(lines)
+        added = [f for f in frames_to_keep if f not in existing]
+        lines.extend(added)
+
         with open(self.homo_path, 'w') as fp:
-            lines = sorted(set(lines))
-            fp.writelines(lines)
+            for l in sorted(set(lines)):
+                fp.write(l + '\n')
+
+        final_n = len(set(lines))
+        print(f"[add_frames] homo90.txt: {before} → {final_n} "
+              f"(dropped {dropped}, added {len(added)})")
+        if self.max_homo_frames and final_n > self.max_homo_frames:
+            print(
+                f"[add_frames] WARNING: homo90.txt has {final_n} frames "
+                f"> max_homo_frames={self.max_homo_frames}. COLMAP will run "
+                f"but will be slow. Tighten one of "
+                f"{{pre_il_lo_offset, man_frames_per_demo, nav_demos_for_colmap, "
+                f"frame_step}} to reduce, or raise max_homo_frames."
+            )
 
 
     def run_register(self, script_path='demo/register_dense.sh'):
@@ -285,8 +417,15 @@ class PipelineExecutor:
         if not osp.exists(self.homo_path):
             print(f'{self.homo_path} not exist after homography, abort')
             return
-        if self.nav_demo is not None:
-            self.add_frames(nav_demos=self.nav_demo)
+        if self.nav_demo is not None or self.skip_demos is not None:
+            self.add_frames(
+                nav_demos=self.nav_demo,
+                skip_demos=self.skip_demos,
+                pre_il_lo_offset=self.pre_il_lo_offset,
+                pre_il_hi_offset=self.pre_il_hi_offset,
+                frame_step=self.frame_step,
+                man_frames_per_demo=self.man_frames_per_demo,
+            )
        # import pdb; pdb.set_trace()
       #  self.add_frames("demo_2")
       #  self.add_frames("demo_3")
@@ -354,5 +493,9 @@ if __name__ == '__main__':
     executor = PipelineExecutor(
         args.video_path, out_dir=args.out_dir, start_end_frames=args.start_end_frames, nav_demo=args.nav_demo, opt_cam=args.opt_cam,
         longside=args.longside, homo_overlap=args.homo_overlap, shared_frames_dir=args.shared_frames_dir,
-        parallel=args.parallel, remove_list=args.remove_list)
+        parallel=args.parallel, remove_list=args.remove_list, skip_demos=args.skip_demos,
+        pre_il_lo_offset=args.pre_il_lo_offset, pre_il_hi_offset=args.pre_il_hi_offset,
+        frame_step=args.frame_step,
+        man_frames_per_demo=args.man_frames_per_demo,
+        max_homo_frames=args.max_homo_frames)
     executor.execute()

@@ -26,8 +26,8 @@ $CONDA_PREFIX/bin/colmap feature_extractor    \
     --ImageReader.camera_model $CAMERA_MODEL \
     --ImageReader.single_camera 1     \
     --ImageReader.existing_camera_id 1 \
-    --SiftExtraction.use_gpu 1 \
-    --SiftExtraction.gpu_index $GPU_IDX \
+    --FeatureExtraction.use_gpu 1 \
+    --FeatureExtraction.gpu_index $GPU_IDX \
     --image_path $IMGS_DIR
 
 $CONDA_PREFIX/bin/colmap sequential_matcher \
