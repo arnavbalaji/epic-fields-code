@@ -31,13 +31,27 @@ def parse_args():
 
 
 def build_forbidden_frames(global_json_path):
-    """Return set of frame filenames (e.g. '003615.png') spanning manipulation sequences."""
+    """Return set of frame filenames (e.g. '003615.png') spanning manipulation sequences.
+
+    Only MANIPULATION demos are forbidden; navigation demos must remain so the
+    homography filter has the parallax frames it needs. Roles come from
+    metadata.json (keys 'man'/'nav') beside global_start_end_frames.json. The
+    committed loop forbade EVERY demo (nav included), which starved the filter to
+    ~200 frames instead of ~3800 -- fixed here to forbid man-only.
+    """
     with open(global_json_path) as f:
         data = json.load(f)
+    man_demos = None
+    meta_path = os.path.join(os.path.dirname(os.path.abspath(global_json_path)), "metadata.json")
+    if os.path.exists(meta_path):
+        meta = json.load(open(meta_path))
+        if isinstance(meta, dict) and "man" in meta:
+            man_demos = set(meta["man"])
     forbidden = set()
     for demo_key, frames in data.items():
+        if man_demos is not None and demo_key not in man_demos:
+            continue
         il_start, il_end = frames[2], frames[-1]
-        
         for n in range(il_start, il_end + 1):
             forbidden.add(f"{n:06d}.png")
     return forbidden
