@@ -90,6 +90,30 @@ $CONDA_PREFIX/bin/colmap feature_extractor    \
     --ImageReader.camera_params "${COLMAP_CAM_PARAMS:-1507.21, 1508.42, 960, 540}" \
     "${MASK_ARGS[@]}" \
     --FeatureExtraction.num_threads ${COLMAP_NUM_THREADS}
+
+# ★★★★★ STOP IF FEATURE EXTRACTION DID NOT SUCCEED. This script has no `set -e`, so before
+#   2026-12-11 a feature_extractor that ABORTED (core dumped) was followed straight into
+#   matching and mapping, and the script still exited 0 -- the caller saw success and an empty
+#   sparse/ dir. MEASURED: a missing $WORK_DIR/homo90.txt makes COLMAP abort with
+#   "Check failed: (file).is_open()", and the run reported COLMAP_RC=0 twenty-five seconds
+#   later having produced nothing. Matching cannot work without a populated database, so there
+#   is nothing to salvage by continuing.
+_EXTRACT_RC=$?
+if [ "$_EXTRACT_RC" != "0" ]; then
+  echo "[colmap] ★★ FEATURE EXTRACTION FAILED (rc=$_EXTRACT_RC). STOPPING."
+  echo "[colmap]   Everything after this needs the database it did not finish writing, so"
+  echo "[colmap]   continuing would produce an EMPTY sparse/ and still look like success."
+  if [ ! -f "$WORK_DIR/homo90.txt" ]; then
+    echo "[colmap]   CAUSE: the image list is MISSING at $WORK_DIR/homo90.txt."
+    echo "[colmap]   COLMAP aborts on it rather than warning. run_homography writes it; if you"
+    echo "[colmap]   are reusing another tree's frames, symlink that tree's homo90.txt in."
+  else
+    echo "[colmap]   The image list IS present ($WORK_DIR/homo90.txt), so this is something"
+    echo "[colmap]   else -- read the colmap output above. rc=127 means the binary was not"
+    echo "[colmap]   found at all (wrong conda env)."
+  fi
+  exit "$_EXTRACT_RC"
+fi
    # --ImageReader.camera_params "1354.6640625, 1352.59326171875, 301.4166259765625, 533.4563598632812"
 
 
