@@ -79,6 +79,16 @@ else
 fi
 
 #SIMPLE_PINHOLE
+# ---- camera announcement (momasplat) ----
+if [ -z "${COLMAP_CAM_PARAMS:-}" ]; then
+  echo "[reconstruct_sparse] WARNING: COLMAP_CAM_PARAMS is unset, so COLMAP will use the built-in"
+  echo "[reconstruct_sparse]   default 1507.21, 1508.42, 960, 540 -- that is ONE specific robot camera"
+  echo "[reconstruct_sparse]   and almost certainly not this capture's. A 3.1% focal error cost 4.9 dB of"
+  echo "[reconstruct_sparse]   scene quality and 16 h of training here. Running reconstruct through the"
+  echo "[reconstruct_sparse]   momasplat CLI sets it from your intrinsics."
+else
+  echo "[reconstruct_sparse] camera: ${COLMAP_CAM_PARAMS}"
+fi
 $CONDA_PREFIX/bin/colmap feature_extractor    \
     --database_path ${DB_PATH} \
     --ImageReader.single_camera 1     \
